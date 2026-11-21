@@ -15,13 +15,13 @@
 
 | | |
 |:---:|:---:|
-| ![总览](docs/assets/screenshots/v3/overview.png) | ![视频压缩](docs/assets/screenshots/v3/compress.png) |
+| ![总览](docs/assets/screenshots/v4/overview.png) | ![视频压缩](docs/assets/screenshots/v4/compress.png) |
 | 总览 —— 环境检测与模块入口 | 视频压缩 —— 四档位 + 码率双模式 |
-| ![视频切割](docs/assets/screenshots/v3/cut.png) | ![视频拼接](docs/assets/screenshots/v3/concat.png) |
+| ![视频切割](docs/assets/screenshots/v4/cut.png) | ![视频拼接](docs/assets/screenshots/v4/concat.png) |
 | 视频切割 —— 多段时间轴 | 视频拼接 —— 按序拼接 |
-| ![格式转换](docs/assets/screenshots/v3/convert.png) | ![文件整理](docs/assets/screenshots/v3/rename.png) |
+| ![格式转换](docs/assets/screenshots/v4/convert.png) | ![文件整理](docs/assets/screenshots/v4/rename.png) |
 | 格式转换 —— 容器互转 | 文件整理 —— 模板重命名 |
-| ![全局设置](docs/assets/screenshots/v3/settings.png) | |
+| ![全局设置](docs/assets/screenshots/v4/settings.png) | |
 | 全局设置 —— FFmpeg / GPU / 输出 | |
 
 > 完整操作流程见 [docs/使用说明.md](docs/使用说明.md)。
