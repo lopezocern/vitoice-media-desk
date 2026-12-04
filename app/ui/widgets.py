@@ -356,7 +356,8 @@ CHECK_ROLE = Qt.ItemDataRole.UserRole + 102  # 是否为当前已选值
 
 _BRAND = "#4f5bd5"
 _TEXT_MAIN = "#1c2333"
-_TEXT_SUB = "#9aa3bd"
+# 辅助说明原来用 #9aa3bd，白底上对比度不足 3:1，实际很难看清
+_TEXT_SUB = "#6b7280"
 _TEXT_DIS = "#b9bfd2"
 _TEXT_DIS_SUB = "#cfd5e2"
 
@@ -411,7 +412,7 @@ class HintItemDelegate(QStyledItemDelegate):
         # 右侧辅助说明
         if hint:
             f_h = QFont(base_font)
-            f_h.setPointSizeF(7.9)
+            f_h.setPointSizeF(8.5)
             painter.setFont(f_h)
             painter.setPen(c_sub)
             w = QFontMetrics(f_h).horizontalAdvance(hint)
@@ -421,7 +422,7 @@ class HintItemDelegate(QStyledItemDelegate):
 
         # 主文案（超宽省略）
         f_m = QFont(base_font)
-        f_m.setPointSizeF(9.5)
+        f_m.setPointSizeF(10.0)
         f_m.setBold(selected)
         painter.setFont(f_m)
         painter.setPen(c_main)
@@ -438,9 +439,9 @@ class HintItemDelegate(QStyledItemDelegate):
         extra = 0
         if hint:
             f = QFont(option.font)
-            f.setPointSizeF(7.9)
+            f.setPointSizeF(8.5)
             extra = QFontMetrics(f).horizontalAdvance(hint) + 20
-        return QSize(base.width() + extra + 22, 33)
+        return QSize(base.width() + extra + 22, 34)
 
 
 def set_combo_items(combo: QComboBox, items) -> None:

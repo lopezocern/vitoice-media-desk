@@ -829,8 +829,8 @@ class CutPage(QWidget):
         f_mode.setSpacing(6)
         self.mode = QComboBox()
         set_combo_items(self.mode, [
-            ("快速流复制", "copy", "秒切，可能有黑帧"),
-            ("精确重编码", "reencode", "逐帧精确"),
+            ("快速流复制", "copy", "不重编码，体积更小"),
+            ("精确重编码", "reencode", "逐帧精确，体积可能增大"),
         ])
         self.mode.setCurrentIndex(1)  # 与标签「默认」一致
         self.mode.currentIndexChanged.connect(self._on_mode_changed)
