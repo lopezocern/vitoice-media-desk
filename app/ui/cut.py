@@ -7,15 +7,18 @@
 from __future__ import annotations
 
 import re
+import threading
 from pathlib import Path
 
-from PySide6.QtCore import QEvent, Qt, Signal
+from PySide6.QtCore import QEvent, QPointF, QRectF, Qt, Signal
+from PySide6.QtGui import QColor, QFont, QPainter, QPen
 from PySide6.QtWidgets import (
     QApplication, QComboBox, QDialog, QFileDialog, QFormLayout, QFrame,
     QHBoxLayout, QLabel, QMessageBox, QProgressBar, QPushButton,
     QScrollArea, QSlider, QSpinBox, QToolButton, QVBoxLayout, QWidget,
 )
 
+from .. import env as appenv
 from .. import state
 from ..config import CRF_BY_SPEED, PRESET_BY_SPEED, AppConfig
 from ..task import CANCELLED, RUNNING, SUCCESS, CutTask, TaskPool
@@ -26,6 +29,320 @@ from .widgets import (
     _COLOR_ERR, _COLOR_WAIT, form_label, page_head, section_title,
     set_combo_items,
 )
+
+
+def _short_ts(t: float) -> str:
+    """紧凑时间：不足 1 小时用 mm:ss，否则 h:mm:ss。"""
+    s = int(round(max(0.0, t)))
+    h, m, sec = s // 3600, (s % 3600) // 60, s % 60
+    return f"{h}:{m:02d}:{sec:02d}" if h else f"{m:02d}:{sec:02d}"
+
+
+def _dur_text(sec: float) -> str:
+    """时长短语：12s / 1m05s / 1h02m。"""
+    s = int(round(max(0.0, sec)))
+    if s < 60:
+        return f"{s}s"
+    m, s2 = divmod(s, 60)
+    if m < 60:
+        return f"{m}m{s2:02d}s"
+    h, m2 = divmod(m, 60)
+    return f"{h}h{m2:02d}m"
+
+
+class TimelineRange(QWidget):
+    """时间轴选区：拖两端手柄调边界、拖中段整体平移，支持多段。
+
+    段以秒存放 [[start, end], ...]；吸附到 0.1 秒，`←/→` 可平移当前段。
+    """
+
+    changed = Signal(int, float, float)   # (段索引, 开始秒, 结束秒)
+    picked = Signal(int)                  # 当前段切换
+
+    PAD = 16
+    BAR_H = 12
+    HANDLE_W = 8
+    HANDLE_H = 34
+    HIT = 11
+    MIN_LEN = 0.3
+    STEP = 0.1
+
+    def __init__(self, duration: float, parent=None):
+        super().__init__(parent)
+        self._dur = max(1.0, float(duration or 0.0))
+        self._segs: list[list[float]] = []
+        self._cur = -1
+        self._view = (0.0, self._dur)   # 当前可视时间范围（窄段自动聚焦）
+        self._drag: tuple[str, int] | None = None
+        self._drag_x0 = 0.0
+        self._drag_seg0: tuple[float, float] = (0.0, 0.0)
+        self.setMinimumHeight(62)
+        self.setMouseTracking(True)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+
+    # ---- 数据接口 ----
+    def segments(self) -> list[list[float]]:
+        return [list(s) for s in self._segs]
+
+    def current(self) -> int:
+        return self._cur
+
+    def set_segments(self, segs: list[list[float]], cur: int = 0) -> None:
+        self._segs = [[max(0.0, min(self._dur, float(a))),
+                       max(0.0, min(self._dur, float(b)))] for a, b in segs]
+        self._cur = cur if 0 <= cur < len(self._segs) else (0 if self._segs else -1)
+        self._ensure_view()
+        self.update()
+
+    def set_current(self, idx: int) -> None:
+        if 0 <= idx < len(self._segs) and idx != self._cur:
+            self._cur = idx
+            self._ensure_view()
+            self.update()
+            self.picked.emit(idx)
+
+    def _ensure_view(self) -> None:
+        """段太窄时自动放大到该段附近，否则显示全片。
+
+        10 秒的段放在 1 小时视频里只有 0.3% 宽度，手柄会叠在一起无法拖动，
+        因此按「段长占比 < 25%」判定为窄段并聚焦（两侧留白）。
+        """
+        if not (0 <= self._cur < len(self._segs)):
+            self._view = (0.0, self._dur)
+            return
+        s, e = self._segs[self._cur]
+        span = max(1e-6, e - s)
+        if span >= self._dur * 0.25:
+            self._view = (0.0, self._dur)
+            return
+        pad = max(span * 1.5, self._dur * 0.04)
+        v0, v1 = max(0.0, s - pad), min(self._dur, e + pad)
+        if v1 - v0 < span * 2.2:
+            if v0 <= 0.0:
+                v1 = min(self._dur, span * 3.2)
+            else:
+                v0 = max(0.0, v1 - span * 3.2)
+        self._view = (v0, v1)
+
+    def set_segment(self, idx: int, start: float, end: float) -> None:
+        """外部精确输入回写：只更新数据，不再发 changed 防循环。"""
+        if 0 <= idx < len(self._segs):
+            s = max(0.0, min(self._dur, float(start)))
+            e = max(0.0, min(self._dur, float(end)))
+            self._segs[idx] = [min(s, e), max(s, e)]
+            self.update()
+
+    def add_segment(self) -> int:
+        if not self._segs:
+            nxt = [0.0, min(self._dur, 10.0)]
+        else:
+            tail = max(e for _s, e in self._segs)
+            nxt = [tail, min(self._dur, tail + 10.0)]
+            if nxt[1] - nxt[0] < self.MIN_LEN:
+                nxt = [max(0.0, self._dur - 10.0), self._dur]
+        self._segs.append(nxt)
+        self._cur = len(self._segs) - 1
+        self._ensure_view()
+        self.update()
+        self.picked.emit(self._cur)
+        return self._cur
+
+    def remove_segment(self, idx: int) -> None:
+        if 0 <= idx < len(self._segs):
+            self._segs.pop(idx)
+            self._cur = max(0, min(self._cur, len(self._segs) - 1))
+            self._ensure_view()
+            self.update()
+            self.picked.emit(self._cur)
+
+    def duration(self) -> float:
+        return self._dur
+
+    def view(self) -> tuple[float, float]:
+        return self._view
+
+    def reset_view(self) -> None:
+        self._view = (0.0, self._dur)
+        self.update()
+
+    # ---- 坐标换算（基于可视范围）----
+    def _x(self, t: float) -> float:
+        w = max(self.width(), 1)
+        v0, v1 = self._view
+        return self.PAD + (t - v0) / max(1e-6, v1 - v0) * (w - 2 * self.PAD)
+
+    def _t(self, x: float) -> float:
+        w = max(self.width(), 1)
+        v0, v1 = self._view
+        span = max(1.0, w - 2 * self.PAD)
+        return max(0.0, min(self._dur, v0 + (x - self.PAD) / span * (v1 - v0)))
+
+    def _snap(self, t: float) -> float:
+        return round(t / self.STEP) * self.STEP
+
+    # ---- 绘制 ----
+    def paintEvent(self, _ev) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        w = self.width()
+        x0, x1 = self.PAD, max(self.PAD + 1, w - self.PAD)
+        cy = 28.0
+        bh = self.BAR_H
+        v0, v1 = self._view
+
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor("#e8ecf6"))
+        p.drawRoundedRect(QRectF(x0, cy - bh / 2, x1 - x0, bh), 6, 6)
+
+        # 段可能落在可视范围外，统一裁剪到轨道区
+        p.save()
+        p.setClipRect(QRectF(x0, 0, x1 - x0, self.height()))
+        for i, (s, e) in enumerate(self._segs):
+            xs, xe = self._x(s), self._x(e)
+            body = QRectF(xs, cy - bh / 2, max(3.0, xe - xs), bh)
+            if i == self._cur:
+                fill = QColor("#4f5bd5")
+                fill.setAlpha(64)
+                p.setBrush(fill)
+                p.setPen(QPen(QColor("#4f5bd5"), 1.5))
+            else:
+                p.setBrush(QColor("#c3cbf0"))
+                p.setPen(Qt.PenStyle.NoPen)
+            p.drawRoundedRect(body, 5, 5)
+
+        if 0 <= self._cur < len(self._segs):
+            s, e = self._segs[self._cur]
+            for xt in (self._x(s), self._x(e)):
+                p.setPen(QPen(QColor("#4f5bd5"), 1.4))
+                p.setBrush(QColor("#ffffff"))
+                p.drawRoundedRect(
+                    QRectF(xt - self.HANDLE_W / 2, cy - self.HANDLE_H / 2,
+                           self.HANDLE_W, self.HANDLE_H), 4, 4)
+                p.setPen(QPen(QColor("#4f5bd5"), 2))
+                p.drawLine(QPointF(xt, cy - 7), QPointF(xt, cy + 7))
+        p.restore()
+
+        f = QFont(self.font())
+        f.setPixelSize(11)
+        p.setFont(f)
+        p.setPen(QColor("#9aa3bd"))
+        half = (x1 - x0) / 2
+        p.drawText(QRectF(x0, cy + 20, half, 16),
+                   Qt.AlignmentFlag.AlignLeft, _short_ts(v0))
+        p.drawText(QRectF(x0 + half, cy + 20, half, 16),
+                   Qt.AlignmentFlag.AlignRight, _short_ts(v1))
+
+        focused = (v1 - v0) < self._dur - 0.01
+        if focused:
+            p.setPen(QColor("#b0b8cc"))
+            p.drawText(QRectF(x0, 2, (x1 - x0) * 0.6, 16),
+                       Qt.AlignmentFlag.AlignLeft, "聚焦中 · 双击看全片")
+
+        if self._drag and 0 <= self._cur < len(self._segs):
+            s, e = self._segs[self._cur]
+            p.setPen(QColor("#4f5bd5"))
+            p.drawText(QRectF(x0, 2, x1 - x0, 16),
+                       Qt.AlignmentFlag.AlignRight,
+                       f"{_short_ts(s)} – {_short_ts(e)}"
+                       f"  ({_dur_text(e - s)})")
+
+    # ---- 交互 ----
+    def _hit(self, pos) -> tuple[str | None, int]:
+        if not self._segs:
+            return (None, -1)
+        x = pos.x()
+        order = list(range(len(self._segs)))
+        if 0 <= self._cur < len(self._segs):
+            order.remove(self._cur)
+            order.insert(0, self._cur)
+        for i in order:
+            s, e = self._segs[i]
+            if abs(x - self._x(s)) <= self.HIT:
+                return ("l", i)
+            if abs(x - self._x(e)) <= self.HIT:
+                return ("r", i)
+        for i in order:
+            s, e = self._segs[i]
+            if self._x(s) < x < self._x(e):
+                return ("move", i)
+        return (None, -1)
+
+    def mousePressEvent(self, ev) -> None:
+        if ev.button() != Qt.MouseButton.LeftButton:
+            return super().mousePressEvent(ev)
+        kind, idx = self._hit(ev.position())
+        if idx < 0:
+            return
+        if idx != self._cur:
+            self._cur = idx
+            self.picked.emit(idx)
+        self._drag = (kind, idx)
+        self._drag_x0 = self._t(ev.position().x())
+        self._drag_seg0 = tuple(self._segs[idx])
+        self.setCursor(Qt.CursorShape.ClosedHandCursor
+                       if kind == "move" else Qt.CursorShape.SizeHorCursor)
+        self.update()
+
+    def mouseMoveEvent(self, ev) -> None:
+        if not self._drag:
+            kind, _idx = self._hit(ev.position())
+            self.setCursor(
+                Qt.CursorShape.SizeHorCursor if kind in ("l", "r")
+                else Qt.CursorShape.OpenHandCursor if kind == "move"
+                else Qt.CursorShape.ArrowCursor)
+            return
+        kind, idx = self._drag
+        t = self._t(ev.position().x())
+        s0, e0 = self._drag_seg0
+        if kind == "l":
+            self._segs[idx][0] = self._snap(min(max(0.0, t), e0 - self.MIN_LEN))
+        elif kind == "r":
+            self._segs[idx][1] = self._snap(
+                max(min(self._dur, t), s0 + self.MIN_LEN))
+        else:
+            length = e0 - s0
+            s = self._snap(min(max(0.0, s0 + (t - self._drag_x0)),
+                               self._dur - length))
+            self._segs[idx] = [s, self._snap(s + length)]
+        self.update()
+        self.changed.emit(idx, *self._segs[idx])
+
+    def mouseReleaseEvent(self, ev) -> None:
+        if self._drag:
+            self._drag = None
+            kind, idx = self._hit(ev.position())
+            self.setCursor(
+                Qt.CursorShape.SizeHorCursor if kind in ("l", "r")
+                else Qt.CursorShape.OpenHandCursor if kind == "move"
+                else Qt.CursorShape.ArrowCursor)
+            self._ensure_view()   # 拖出可视范围后重新聚焦
+            self.update()
+        super().mouseReleaseEvent(ev)
+
+    def mouseDoubleClickEvent(self, ev) -> None:
+        """双击恢复全片视图。"""
+        self.reset_view()
+        super().mouseDoubleClickEvent(ev)
+
+    def keyPressEvent(self, ev) -> None:
+        if not (0 <= self._cur < len(self._segs)):
+            return super().keyPressEvent(ev)
+        step = self.STEP * (10 if ev.modifiers() & Qt.KeyboardModifier.ShiftModifier else 1)
+        s, e = self._segs[self._cur]
+        if ev.key() in (Qt.Key.Key_Left, Qt.Key.Key_Right):
+            d = -step if ev.key() == Qt.Key.Key_Left else step
+            if ev.modifiers() & Qt.KeyboardModifier.ControlModifier:
+                # Ctrl+方向：只动结束点
+                ne = max(s + self.MIN_LEN, min(self._dur, e + d))
+                self._segs[self._cur][1] = self._snap(ne)
+            else:
+                length = e - s
+                ns = min(max(0.0, s + d), self._dur - length)
+                self._segs[self._cur] = [self._snap(ns), self._snap(ns + length)]
+            self.update()
+            self.changed.emit(self._cur, *self._segs[self._cur])
+            return
+        super().keyPressEvent(ev)
 
 
 class CutRow(QWidget):
@@ -114,171 +431,208 @@ class CutRow(QWidget):
 
 
 class CutDialog(QDialog):
-    """时间段编辑对话框：一个文件的多段 (开始-结束)。"""
+    """时间段编辑对话框：拖动时间轴选起止，精确输入作为可选辅助。"""
 
-    def __init__(self, parent, existing: list[list[str]]):
+    def __init__(self, parent, existing: list[list[str]], duration: float = 0.0):
         super().__init__(parent)
         self.setWindowTitle("设置切割时间段")
-        self._rows: list[tuple[TimeField, TimeField, QLabel]] = []
+        self._dur = float(duration or 0.0)
+        self._result: list[list[str]] = []
+        self._chip_btns: list[QPushButton] = []
         self._build(existing)
 
     def _build(self, existing: list[list[str]]) -> None:
         lay = QVBoxLayout(self)
         lay.setContentsMargins(18, 16, 18, 16)
-        tip = QLabel("每段「开始 - 结束」各输出一个文件；可微调 时:分:秒，"
-                     "或粘贴文本自动识别秒/MM:SS/HH:MM:SS 并拆分多段。")
-        tip.setWordWrap(True)
+        lay.setSpacing(10)
+
+        head = QHBoxLayout()
+        tip = QLabel("拖两端手柄调起止，拖色块中间整体平移；键盘 ←/→ 微调。")
         tip.setStyleSheet("color:#8b93ab;font-size:12px;")
-        lay.addWidget(tip)
+        head.addWidget(tip)
+        head.addStretch(1)
+        self._src_lbl = QLabel(
+            f"源时长 {_short_ts(self._dur)}" if self._dur > 0
+            else "源时长未知（按 1 分钟估算）")
+        self._src_lbl.setStyleSheet("color:#5b6478;font-size:12px;")
+        head.addWidget(self._src_lbl)
+        lay.addLayout(head)
 
-        self.listarea = QScrollArea()
-        self.listarea.setWidgetResizable(True)
-        self.container = QWidget()
-        self.clist = QVBoxLayout(self.container)
-        self.clist.setContentsMargins(0, 0, 0, 0)
-        self.clist.setSpacing(8)
-        self.clist.addStretch(1)
-        self.listarea.setWidget(self.container)
-        lay.addWidget(self.listarea, 1)
+        self.timeline = TimelineRange(self._dur if self._dur > 0 else 60.0)
+        self.timeline.changed.connect(self._on_timeline_changed)
+        self.timeline.picked.connect(self._on_picked)
+        lay.addWidget(self.timeline)
 
-        init = [(parse_ts(x[0]) or 0, parse_ts(x[1]) or 0)
-                for x in (existing or [["00:00:00", "00:00:00"]])]
-        for ss, es in init:
-            self._add_row(ss, es)
+        self._chip_box = QWidget()
+        self._chip_lay = QHBoxLayout(self._chip_box)
+        self._chip_lay.setContentsMargins(0, 0, 0, 0)
+        self._chip_lay.setSpacing(6)
+        lay.addWidget(self._chip_box)
+
+        # 精确输入默认收起：需要秒级精度或批量粘贴时再展开
+        self._fine = QWidget()
+        fl = QHBoxLayout(self._fine)
+        fl.setContentsMargins(0, 0, 0, 0)
+        fl.setSpacing(8)
+        self._sf = TimeField()
+        self._ef = TimeField()
+        self._sf.setToolTip("开始时间（精确到秒）")
+        self._ef.setToolTip("结束时间（精确到秒）")
+        self._sf.valueChanged.connect(self._on_fine_changed)
+        self._ef.valueChanged.connect(self._on_fine_changed)
+        paste = QPushButton("粘贴时间")
+        paste.setObjectName("Ghost")
+        paste.setCursor(Qt.CursorShape.PointingHandCursor)
+        paste.setToolTip("从剪贴板批量识别多段，如 00:00-00:10 / 01:30-02:00")
+        paste.clicked.connect(self._paste_clipboard)
+        fl.addWidget(QLabel("精确"))
+        fl.addWidget(self._sf, 1)
+        fl.addWidget(QLabel("—"))
+        fl.addWidget(self._ef, 1)
+        fl.addWidget(paste)
+        self._fine.setVisible(False)
+        lay.addWidget(self._fine)
 
         bar = QHBoxLayout()
-        self.fmt_combo = QComboBox()
-        set_combo_items(self.fmt_combo, [
-            ("格式：自动识别", "auto", "推荐"),
-            ("秒", "s", "如 90"),
-            ("MM:SS", "ms", "如 01:30"),
-            ("HH:MM:SS", "hms", "如 00:01:30"),
-        ])
-        self.fmt_combo.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.paste_btn = QPushButton("粘贴时间")
-        self.paste_btn.setObjectName("Ghost")
-        self.paste_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.paste_btn.clicked.connect(self._paste_clipboard)
+        self._fine_btn = QPushButton("精确输入")
+        self._fine_btn.setObjectName("Ghost")
+        self._fine_btn.setCheckable(True)
+        self._fine_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._fine_btn.setToolTip("展开后可输入到秒，或从剪贴板批量粘贴")
+        self._fine_btn.toggled.connect(self._fine.setVisible)
         self._tot_lbl = QLabel("")
         self._tot_lbl.setStyleSheet("color:#8b93ab;font-size:12px;")
-        add = QPushButton("+ 添加时间段")
-        add.setObjectName("Ghost")
-        add.setCursor(Qt.CursorShape.PointingHandCursor)
-        add.setToolTip("新增一段，开始时间自动接上一段结束")
-        add.clicked.connect(self._add_tail)
-        bar.addWidget(self.fmt_combo)
-        bar.addWidget(self.paste_btn)
-        bar.addStretch(1)
-        bar.addWidget(self._tot_lbl)
-        bar.addWidget(add)
-        lay.addLayout(bar)
-
-        btns = QHBoxLayout()
         ok = QPushButton("确定")
         ok.setObjectName("Primary")
         ok.clicked.connect(self._accept)
         cancel = QPushButton("取消")
         cancel.setObjectName("Ghost")
         cancel.clicked.connect(self.reject)
-        btns.addStretch(1)
-        btns.addWidget(cancel)
-        btns.addWidget(ok)
-        lay.addLayout(btns)
+        bar.addWidget(self._fine_btn)
+        bar.addStretch(1)
+        bar.addWidget(self._tot_lbl)
+        bar.addWidget(cancel)
+        bar.addWidget(ok)
+        lay.addLayout(bar)
+
+        # 初始段：沿用已设置的，否则给一段 0~10s（拖动即可改）
+        segs: list[list[float]] = []
+        for x in (existing or []):
+            a = parse_ts(x[0]) or 0
+            b = parse_ts(x[1]) or 0
+            if b > a:
+                segs.append([float(a), float(b)])
+        if not segs:
+            segs = [[0.0, min(self.timeline.duration(), 10.0)]]
+        self.timeline.set_segments(segs, 0)
+        self._rebuild_chips()
+        self._sync_fine()
         self._refresh_totals()
         self._update_size()
 
     def _update_size(self) -> None:
-        """高度随段数自适应：段少不空旷，段多到上限再内部滚动。"""
-        h = min(640, max(240, 180 + len(self._rows) * 44))
-        self.resize(780, h)
+        self.resize(820, 330)
 
-    def _add_row(self, start_sec: int, end_sec: int) -> None:
-        row = QWidget()
-        row.setObjectName("SegCard")
-        h = QHBoxLayout(row)
-        h.setContentsMargins(10, 8, 10, 8)
-        h.setSpacing(6)
-        s = TimeField(); e = TimeField()
-        s.set_secs(start_sec); e.set_secs(end_sec)
-        s.setToolTip("开始时间：三栏微调或粘贴")
-        e.setToolTip("结束时间：三栏微调或粘贴")
-        dash = QLabel("—")
-        dash.setStyleSheet("color:#8b93ab;")
-        dur = QLabel("—")
-        dur.setMinimumWidth(56)
-        dur.setAlignment(Qt.AlignmentFlag.AlignRight)
-        dur.setStyleSheet(
-            "color:#8b93ab;font-size:12px;font-variant-numeric:tabular-nums;")
-        chain = QPushButton("接上段")
-        chain.setObjectName("Ghost")
-        chain.setCursor(Qt.CursorShape.PointingHandCursor)
-        chain.setToolTip("把开始时间设为上一段结束，实现连续切割")
-        delbtn = QPushButton("✕")
-        delbtn.setObjectName("Ghost")
-        delbtn.setCursor(Qt.CursorShape.PointingHandCursor)
-        delbtn.setFixedWidth(36)
-        delbtn.setToolTip("删除此段")
-        h.addWidget(s, 1)
-        h.addWidget(dash, 0)
-        h.addWidget(e, 1)
-        h.addWidget(dur, 0)
-        h.addWidget(chain, 0)
-        h.addWidget(delbtn, 0)
-        self.clist.insertWidget(self.clist.count() - 1, row)
-        self._rows.append((s, e, dur))
-        s.valueChanged.connect(self._refresh_totals)
-        e.valueChanged.connect(self._refresh_totals)
-        chain.clicked.connect(
-            lambda: (s.set_secs(self._prev_end(row)), self._refresh_totals()))
-        delbtn.clicked.connect(lambda: self._del_row(row))
-        self._update_size()
+    # ---- 段标签 ----
+    def _clear_chips(self) -> None:
+        while self._chip_lay.count():
+            it = self._chip_lay.takeAt(0)
+            w = it.widget()
+            if w is not None:
+                w.setParent(None)
+                w.deleteLater()
+        self._chip_btns.clear()
 
-    def _prev_end(self, row: QWidget) -> int:
-        idx = next(i for i, r in enumerate(self._rows)
-                   if r[0].parentWidget() is row)
-        return self._rows[idx - 1][1].secs() if idx > 0 else 0
+    @staticmethod
+    def _chip_text(i: int, s: float, e: float) -> str:
+        return f"#{i + 1}  {_short_ts(s)}–{_short_ts(e)} · {_dur_text(e - s)}"
 
-    def _del_row(self, row: QWidget) -> None:
-        self._rows.remove(
-            next(r for r in self._rows if r[0].parentWidget() is row))
-        row.setParent(None)
-        row.deleteLater()
+    def _rebuild_chips(self) -> None:
+        self._clear_chips()
+        segs = self.timeline.segments()
+        cur = self.timeline.current()
+        for i, (s, e) in enumerate(segs):
+            btn = QPushButton(self._chip_text(i, s, e))
+            btn.setObjectName("SegChip")
+            btn.setCheckable(True)
+            btn.setChecked(i == cur)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.clicked.connect(lambda _=False, k=i: self._pick(k))
+            x = QToolButton()
+            x.setText("×")
+            x.setObjectName("ChipClose")
+            x.setCursor(Qt.CursorShape.PointingHandCursor)
+            x.setToolTip("删除此段")
+            x.clicked.connect(lambda _=False, k=i: self._remove_seg(k))
+            self._chip_lay.addWidget(btn)
+            self._chip_lay.addWidget(x)
+            self._chip_btns.append(btn)
+        add = QPushButton("+ 添加")
+        add.setObjectName("Ghost")
+        add.setCursor(Qt.CursorShape.PointingHandCursor)
+        add.setToolTip("追加一段，再拖动调整位置")
+        add.clicked.connect(self._add_seg)
+        self._chip_lay.addWidget(add)
+        self._chip_lay.addStretch(1)
+
+    def _pick(self, idx: int) -> None:
+        self.timeline.set_current(idx)
+        for i, b in enumerate(self._chip_btns):
+            b.setChecked(i == self.timeline.current())
+        self._sync_fine()
+
+    def _add_seg(self) -> None:
+        self.timeline.add_segment()
+        self._rebuild_chips()
+        self._sync_fine()
         self._refresh_totals()
-        self._update_size()
 
-    def _add_tail(self) -> None:
-        prev = self._rows[-1][1].secs() if self._rows else 0
-        self._add_row(prev, prev)
+    def _remove_seg(self, idx: int) -> None:
+        if len(self.timeline.segments()) <= 1:
+            QMessageBox.information(self, "提示", "至少保留一段。")
+            return
+        self.timeline.remove_segment(idx)
+        self._rebuild_chips()
+        self._sync_fine()
+        self._refresh_totals()
+
+    # ---- 联动 ----
+    def _on_timeline_changed(self, idx: int, s: float, e: float) -> None:
+        if 0 <= idx < len(self._chip_btns):
+            self._chip_btns[idx].setText(self._chip_text(idx, s, e))
+        self._sync_fine()
+        self._refresh_totals()
+
+    def _on_picked(self, idx: int) -> None:
+        for i, b in enumerate(self._chip_btns):
+            b.setChecked(i == idx)
+        self._sync_fine()
+
+    def _sync_fine(self) -> None:
+        i = self.timeline.current()
+        segs = self.timeline.segments()
+        if not (0 <= i < len(segs)):
+            return
+        s, e = segs[i]
+        self._sf.blockSignals(True)
+        self._ef.blockSignals(True)
+        self._sf.set_secs(int(round(s)))
+        self._ef.set_secs(int(round(e)))
+        self._sf.blockSignals(False)
+        self._ef.blockSignals(False)
+
+    def _on_fine_changed(self) -> None:
+        i = self.timeline.current()
+        self.timeline.set_segment(i, self._sf.secs(), self._ef.secs())
+        segs = self.timeline.segments()
+        if 0 <= i < len(segs) and i < len(self._chip_btns):
+            self._chip_btns[i].setText(self._chip_text(i, *segs[i]))
         self._refresh_totals()
 
     def _refresh_totals(self) -> None:
-        total = 0
-        n = 0
-        valid = True
-        for s, e, dur in self._rows:
-            ss, es = s.secs(), e.secs()
-            if es <= ss:
-                dur.setText("时长无效")
-                dur.setStyleSheet(
-                    "color:#d1495b;font-size:12px;font-weight:600;")
-                s.set_invalid(True)
-                e.set_invalid(True)
-                valid = False
-                continue
-            dur.setText(fmt_secs(es - ss))
-            dur.setStyleSheet(
-                "color:#8b93ab;font-size:12px;"
-                "font-variant-numeric:tabular-nums;")
-            s.set_invalid(False)
-            e.set_invalid(False)
-            total += es - ss
-            n += 1
-        if self._rows and valid:
-            self._set_tot(f"{n} 段 · 总时长 {fmt_secs(total)}", ok=True)
-        elif self._rows:
-            self._set_tot("存在无效时间段", ok=False)
-        else:
-            self._set_tot("", ok=True)
+        segs = self.timeline.segments()
+        total = sum(max(0.0, e - s) for s, e in segs)
+        self._set_tot(f"{len(segs)} 段 · 总时长 {_dur_text(total)}", ok=True)
 
     def _set_tot(self, text: str, ok: bool) -> None:
         self._tot_lbl.setText(text)
@@ -290,20 +644,21 @@ class CutDialog(QDialog):
             f"color:{color};background:{bg};border-radius:999px;"
             "padding:3px 12px;font-size:12px;font-weight:600;")
 
-    def _parse_paste(self, text: str, fmt: str) -> list[tuple[int, int]]:
+    # ---- 粘贴 ----
+    def _parse_paste(self, text: str) -> list[tuple[int, int]]:
         pairs: list[tuple[int, int]] = []
         for line in text.splitlines():
             line = line.strip()
             if not line:
                 continue
-            a, b = None, None
+            a = b = None
             parts = [x.strip() for x in re.split(r"[-–—～~]", line)]
             if len(parts) == 2:
-                a, b = parse_ts(parts[0], fmt), parse_ts(parts[1], fmt)
+                a, b = parse_ts(parts[0]), parse_ts(parts[1])
             else:
                 cells = [x for x in re.split(r"[\s,，]+", line) if x]
                 if len(cells) == 2:
-                    a, b = parse_ts(cells[0], fmt), parse_ts(cells[1], fmt)
+                    a, b = parse_ts(cells[0]), parse_ts(cells[1])
             if a is not None and b is not None and b > a:
                 pairs.append((a, b))
         return pairs
@@ -312,30 +667,31 @@ class CutDialog(QDialog):
         text = (QApplication.clipboard().text() or "").strip()
         if not text:
             return
-        fmt = self.fmt_combo.currentData()
-        segs = self._parse_paste(text, fmt)
+        segs = self._parse_paste(text)
         if not segs:
             QMessageBox.information(self, "无法识别",
                                     f"未能从剪贴板解析出时间区间：\n{text}")
             return
-        if (len(self._rows) == 1 and self._rows[0][0].secs() == 0
-                and self._rows[0][1].secs() == 0):
-            self._del_row(self._rows[0][0].parentWidget())
-        for a, b in segs:
-            self._add_row(a, b)
+        self.timeline.set_segments([[float(a), float(b)] for a, b in segs], 0)
+        self._rebuild_chips()
+        self._sync_fine()
         self._refresh_totals()
 
     def _accept(self) -> None:
-        segs: list[list[str]] = []
-        for s, e, _dur in self._rows:
-            ss, es = s.secs(), e.secs()
+        segs = self.timeline.segments()
+        if not segs:
+            QMessageBox.warning(self, "缺少时间段", "请至少设置一段。")
+            return
+        out: list[list[str]] = []
+        for s, e in segs:
+            ss, es = int(round(s)), int(round(e))
             if es <= ss:
                 QMessageBox.warning(
                     self, "时间段无效",
                     f"「{fmt_secs(ss)} - {fmt_secs(es)}」结束必须晚于开始。")
                 return
-            segs.append([fmt_secs(ss), fmt_secs(es)])
-        self._result = segs
+            out.append([fmt_secs(ss), fmt_secs(es)])
+        self._result = out
         self.accept()
 
     def result_segments(self) -> list[list[str]]:
@@ -344,6 +700,7 @@ class CutDialog(QDialog):
 
 class CutPage(QWidget):
     task_count_changed = Signal(int, int, int)  # running, done, failed
+    duration_ready = Signal(str, float)         # (文件, 秒)
 
     def __init__(self, pool: TaskPool, parent=None):
         super().__init__(parent)
@@ -351,9 +708,25 @@ class CutPage(QWidget):
         self._tasks: dict[str, CutTask] = {}
         self._rows: dict[str, CutRow] = {}
         self._segments: dict[str, list[list[str]]] = {}
+        self._durations: dict[str, float] = {}   # 文件时长缓存（秒）
         self._done = self._failed = self._cancelled = 0
         self._env = None
+        self.duration_ready.connect(self._on_duration_ready)
         self._build_ui()
+
+    def _on_duration_ready(self, key: str, secs: float) -> None:
+        if secs > 0:
+            self._durations[key] = secs
+
+    def _probe_duration(self, key: str) -> None:
+        """后台探测时长，不阻塞添加文件。"""
+        def work() -> None:
+            try:
+                ms = appenv.probe_duration_ms(Path(key))
+            except Exception:
+                ms = 0
+            self.duration_ready.emit(key, (ms or 0) / 1000.0)
+        threading.Thread(target=work, daemon=True).start()
         state.state.env_changed.connect(self._on_env_change)
         if state.state.env is not None:
             self._on_env_change()
@@ -594,6 +967,7 @@ class CutPage(QWidget):
             self._rows[key] = row
             self._tasks[key] = None
             self._segments[key] = []
+            self._probe_duration(key)   # 时间轴需要总时长
             self._refresh_summary()
 
     def _remove_row(self, key: str) -> None:
@@ -602,6 +976,7 @@ class CutPage(QWidget):
             task.request_stop()
         self._tasks.pop(key, None)
         self._segments.pop(key, None)
+        self._durations.pop(key, None)
         row = self._rows.pop(key, None)
         if row:
             row.setParent(None)
@@ -613,7 +988,17 @@ class CutPage(QWidget):
         if task is not None and task.status == RUNNING:
             QMessageBox.information(self, "提示", "正在切割中，请先停止。")
             return
-        dlg = CutDialog(self, self._segments.get(key, []))
+        dur = self._durations.get(key) or 0.0
+        if dur <= 0:
+            # 异步探测可能还没回来：这里同步兜底一次（ffprobe 通常几百毫秒）
+            try:
+                ms = appenv.probe_duration_ms(Path(key))
+                dur = (ms or 0) / 1000.0
+                if dur > 0:
+                    self._durations[key] = dur
+            except Exception:
+                dur = 0.0
+        dlg = CutDialog(self, self._segments.get(key, []), duration=dur)
         if dlg.exec():
             segs = dlg.result_segments()
             self._segments[key] = segs

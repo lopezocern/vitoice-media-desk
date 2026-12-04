@@ -195,6 +195,22 @@ QPushButton#WinBtnClose:hover{background:#d1495b;color:#fff;}
 QSizeGrip{width:16px;height:16px;background:transparent;border:none;}
 /* 无边框窗口的透明缩放手柄：盖在边缘控件之上，仅接管鼠标与光标 */
 QWidget#ResizeGrip{background:transparent;border:none;}
+/* 切割时间段标签：选中为品牌色浅底，未选中为描边 */
+QPushButton#SegChip{
+    background:#f6f8fd;border:1px solid #dbe2f2;border-radius:999px;
+    padding:5px 14px;font-size:12px;color:#4a5268;
+    font-variant-numeric:tabular-nums;
+}
+QPushButton#SegChip:hover{border-color:#4f5bd5;color:#4f5bd5;}
+/* 选中态只改配色：加粗会让按钮在选中后变宽、文字被裁 */
+QPushButton#SegChip:checked{
+    background:#eaecfb;border-color:#4f5bd5;color:#3b46c4;
+}
+QToolButton#ChipClose{
+    background:transparent;border:none;color:#9aa3bd;
+    font-size:14px;padding:0 4px;
+}
+QToolButton#ChipClose:hover{color:#d1495b;}
 
 /* ---- 任务列表：内部容器透明，透出滚动区白底（修复深色模式黑框） ---- */
 QScrollArea>QWidget>QWidget{background:transparent;}
