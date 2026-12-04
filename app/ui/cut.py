@@ -398,6 +398,7 @@ class CutRow(QWidget):
 
         self.info_lbl = QLabel("未设置时间段")
         self.info_lbl.setObjectName("TaskMeta")
+        self.info_lbl.setWordWrap(True)
         lay.addWidget(self.info_lbl)
 
         bot = QHBoxLayout()
@@ -838,6 +839,12 @@ class CutPage(QWidget):
         f_mode.addStretch(1)
         form.addRow(form_label("切割方式"), f_mode)
 
+        # 方式说明：重编码会用画质档位重新压缩，原片码率低时输出反而更大
+        self.mode_hint = QLabel("")
+        self.mode_hint.setWordWrap(True)
+        self.mode_hint.setStyleSheet("color:#8b93ab;font-size:12px;")
+        form.addRow(self.mode_hint)
+
         # 四档位：与压缩页同一体系（从慢到快），切档时 CRF 联动到该档默认值
         self.speed = Segmented([
             ("极致画质", "best"),
@@ -943,6 +950,17 @@ class CutPage(QWidget):
         reenc = self.mode.currentData() == "reencode"
         self.speed.setEnabled(reenc)
         self.crf_zone.setEnabled(reenc)
+        if reenc:
+            self.mode_hint.setText(
+                f"重编码会用当前画质档位（CRF {self.crf.value()}）重新压缩："
+                "切点逐帧精确，但如果原片码率较低，输出可能比原片更大。"
+                "目的只是减小体积时请选「快速流复制」，或用「视频压缩」页。")
+            self.mode_hint.setStyleSheet("color:#b7791f;font-size:12px;")
+        else:
+            self.mode_hint.setText(
+                "流复制不重新编码，体积按时长比例缩小、速度最快且无损；"
+                "切点对齐最近关键帧，首尾可能有约 1 秒偏差。")
+            self.mode_hint.setStyleSheet("color:#8b93ab;font-size:12px;")
 
     def _on_speed_changed(self, *_args) -> None:
         # 档位=预设包：未手动调整前，CRF 跟随档位默认值
@@ -951,6 +969,11 @@ class CutPage(QWidget):
     def _on_crf_changed(self, v: int) -> None:
         self.crf_val.setText(str(v))
         self.crf_tag.setText(_crf_tag(v))
+        if self.mode.currentData() == "reencode":
+            self.mode_hint.setText(
+                f"重编码会用当前画质档位（CRF {v}）重新压缩："
+                "切点逐帧精确，但如果原片码率较低，输出可能比原片更大。"
+                "目的只是减小体积时请选「快速流复制」，或用「视频压缩」页。")
 
     def _pick_files(self) -> None:
         files, _ = QFileDialog.getOpenFileNames(
@@ -1086,7 +1109,25 @@ class CutPage(QWidget):
             return
         if task.status == SUCCESS:
             row.set_done(True, "完成")
-            row.set_segments_text(f"已输出 {len(task.outputs)} 个文件")
+            out_total = 0
+            for p in task.outputs:
+                try:
+                    out_total += Path(p).stat().st_size
+                except OSError:
+                    pass
+            try:
+                src = Path(task.input_path).stat().st_size
+            except OSError:
+                src = 0
+            text = f"已输出 {len(task.outputs)} 个文件 · {human_size(out_total)}"
+            if src > 0 and out_total > 0:
+                ratio = out_total / src
+                if ratio > 1.02:
+                    text += (f"（原片 {human_size(src)}，增大 {int(round((ratio - 1) * 100))}%"
+                            "｜重编码码率高于原片，改用「快速流复制」可减小体积）")
+                else:
+                    text += f"（为原片 {int(round(ratio * 100))}%）"
+            row.set_segments_text(text)
             self._done += 1
         elif task.status == CANCELLED:
             row.set_cancelled()
