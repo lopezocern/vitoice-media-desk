@@ -193,6 +193,8 @@ QPushButton#WinBtn,QPushButton#WinBtnClose{background:transparent;border:none;bo
 QPushButton#WinBtn:hover,QPushButton#WinBtnClose:hover{background:#eef1f8;color:#1f2740;}
 QPushButton#WinBtnClose:hover{background:#d1495b;color:#fff;}
 QSizeGrip{width:16px;height:16px;background:transparent;border:none;}
+/* 无边框窗口的透明缩放手柄：盖在边缘控件之上，仅接管鼠标与光标 */
+QWidget#ResizeGrip{background:transparent;border:none;}
 
 /* ---- 任务列表：内部容器透明，透出滚动区白底（修复深色模式黑框） ---- */
 QScrollArea>QWidget>QWidget{background:transparent;}

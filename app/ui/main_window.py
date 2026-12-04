@@ -409,6 +409,7 @@ class MainWindow(QMainWindow):
         self._resizing = Qt.Edge(0)          # 当前拖拽的缩放边
         self._resize_geo = None              # 拖拽起始窗口几何
         self._resize_pos = None              # 拖拽起始全局鼠标位置
+        self._grips: list[QWidget] = []      # 边缘/角落缩放手柄（覆盖在内容之上）
         self._prev_running = 0               # 上一轮「运行中」任务数（用于批次完成判定）
         self._batch_base = (0, 0)            # 本批次开始时的（完成, 失败）累计值
         self._tray = None                    # 托盘图标（首次通知时才创建）
@@ -554,6 +555,9 @@ class MainWindow(QMainWindow):
         state.state.env_changed.connect(self._refresh_env)
         if state.state.env is not None:
             self._refresh_env()
+
+        # 放在最后创建并置顶：盖在标题栏/侧边栏/状态栏之上接管边缘拖拽
+        self._create_resize_grips()
 
     # ---- 侧边栏 ----
     def _toggle_sidebar(self) -> None:
@@ -717,17 +721,84 @@ class MainWindow(QMainWindow):
         QApplication.alert(self, 0)                # 任务栏闪烁，切回窗口即停
 
     # ---- 无边框窗口：边缘/角落拖拽缩放 ----
+    @staticmethod
+    def _edge_bits(edges) -> int:
+        """把 Qt.Edge 取成位掩码整数。
+
+        PySide6 较新版本里 Qt.Edge 是 flag 枚举，直接 int() 会抛 TypeError，
+        必须取 .value；这里统一兜底，兼容新旧版本。
+        """
+        return int(getattr(edges, "value", edges))
+
+    def _create_resize_grips(self) -> None:
+        """在四边/四角铺透明手柄，接管边缘拖拽。
+
+        无边框窗口的内容铺满整个客户区，边缘命中的其实是侧边栏 / 标题栏 /
+        状态栏 / 页面等子控件，它们的鼠标事件不会冒泡到主窗口，
+        因此仅靠 root 上的事件过滤无法从边缘拖拽缩放。
+        这里用置顶的透明手柄覆盖边缘：不改布局，也不影响观感。
+        """
+        H = Qt.CursorShape.SizeHorCursor
+        V = Qt.CursorShape.SizeVerCursor
+        FD = Qt.CursorShape.SizeFDiagCursor
+        BD = Qt.CursorShape.SizeBDiagCursor
+        specs = [
+            ("left", Qt.Edge.LeftEdge, H),
+            ("right", Qt.Edge.RightEdge, H),
+            ("top", Qt.Edge.TopEdge, V),
+            ("bottom", Qt.Edge.BottomEdge, V),
+            ("tl", Qt.Edge.LeftEdge | Qt.Edge.TopEdge, FD),
+            ("br", Qt.Edge.RightEdge | Qt.Edge.BottomEdge, FD),
+            ("tr", Qt.Edge.RightEdge | Qt.Edge.TopEdge, BD),
+            ("bl", Qt.Edge.LeftEdge | Qt.Edge.BottomEdge, BD),
+        ]
+        for _name, edges, cur in specs:
+            g = QWidget(self._root)
+            g.setObjectName("ResizeGrip")
+            g.setCursor(cur)
+            g.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
+            g._edges = edges                      # 供 eventFilter 读取
+            g.installEventFilter(self)
+            g.show()
+            self._grips.append(g)
+        self._layout_resize_grips()
+
+    def _layout_resize_grips(self) -> None:
+        if not self._grips:
+            return
+        w, h = self._root.width(), self._root.height()
+        m = self._RESIZE_M
+        c = m * 2
+        boxes = [
+            (0, c, m, h - 2 * c), (w - m, c, m, h - 2 * c),
+            (c, 0, w - 2 * c, m), (c, h - m, w - 2 * c, m),
+            (0, 0, c, c), (w - c, h - c, c, c),
+            (w - c, 0, c, c), (0, h - c, c, c),
+        ]
+        hidden = self.isMaximized()
+        for g, (x, y, gw, gh) in zip(self._grips, boxes):
+            g.setGeometry(x, y, max(gw, 1), max(gh, 1))
+            g.setVisible(not hidden)
+            if not hidden:
+                g.raise_()
+
+    def resizeEvent(self, ev) -> None:
+        super().resizeEvent(ev)
+        self._layout_resize_grips()
+
     def _resize_cursor(self, edges) -> Qt.CursorShape:
-        e = int(edges)
-        if e in (0b1010, 0b0101):      # 左|右 / 上|下（整边）
-            return Qt.CursorShape.SizeHorCursor if e & 0b0011 else Qt.CursorShape.SizeVerCursor
-        if e & 0b0011 and e & 0b1100:  # 四角
-            return (Qt.CursorShape.SizeBDiagCursor
-                    if (e & 0b0001) == (e & 0b1000)
-                    else Qt.CursorShape.SizeFDiagCursor)
-        if e & 0b0011:
+        # Qt.Edge 实际取值：Top=0x1 / Left=0x2 / Right=0x4 / Bottom=0x8
+        e = self._edge_bits(edges)
+        left, right = e & 0x2, e & 0x4
+        top, bottom = e & 0x1, e & 0x8
+        if (left or right) and (top or bottom):
+            # 左上 / 右下 是「\」方向，其余两角是「/」方向
+            if (left and top) or (right and bottom):
+                return Qt.CursorShape.SizeFDiagCursor
+            return Qt.CursorShape.SizeBDiagCursor
+        if left or right:
             return Qt.CursorShape.SizeHorCursor
-        if e & 0b1100:
+        if top or bottom:
             return Qt.CursorShape.SizeVerCursor
         return Qt.CursorShape.ArrowCursor
 
@@ -742,26 +813,27 @@ class MainWindow(QMainWindow):
         return e
 
     def eventFilter(self, obj, ev) -> bool:
-        if obj is not self._root:
+        is_grip = obj in self._grips
+        if obj is not self._root and not is_grip:
             return super().eventFilter(obj, ev)
         t = ev.type()
         if t == QEvent.Type.MouseMove:
-            if self.isMaximized():
-                self._root.setCursor(Qt.CursorShape.ArrowCursor)
-                return super().eventFilter(obj, ev)
-            edges = self._resize_edges(ev.position().toPoint())
-            self._root.setCursor(self._resize_cursor(edges))
             if self._resizing:
                 self._apply_resize(ev.globalPosition().toPoint())
                 return True
+            if not is_grip and not self.isMaximized():
+                self._root.setCursor(self._resize_cursor(
+                    self._resize_edges(ev.position().toPoint())))
             return super().eventFilter(obj, ev)
         if t == QEvent.Type.MouseButtonPress:
-            if (ev.button() == Qt.MouseButton.LeftButton and not self.isMaximized()
-                    and self._resize_edges(ev.position().toPoint()) != Qt.Edge(0)):
-                self._resizing = self._resize_edges(ev.position().toPoint())
-                self._resize_geo = self.geometry()
-                self._resize_pos = ev.globalPosition().toPoint()
-                return True
+            if ev.button() == Qt.MouseButton.LeftButton and not self.isMaximized():
+                edges = (getattr(obj, "_edges", Qt.Edge(0)) if is_grip
+                         else self._resize_edges(ev.position().toPoint()))
+                if edges != Qt.Edge(0):
+                    self._resizing = edges
+                    self._resize_geo = self.geometry()
+                    self._resize_pos = ev.globalPosition().toPoint()
+                    return True
         elif t == QEvent.Type.MouseButtonRelease:
             if self._resizing:
                 self._resizing = Qt.Edge(0)
@@ -775,21 +847,22 @@ class MainWindow(QMainWindow):
         dx = gpos.x() - pos.x()
         dy = gpos.y() - pos.y()
         x, y, w, h = geo.x(), geo.y(), geo.width(), geo.height()
-        e = int(self._resizing)
-        if e & 0b0010: w = geo.width() + dx       # right
-        if e & 0b1000: h = geo.height() + dy      # bottom
-        if e & 0b0001:                            # left
+        # Qt.Edge 实际取值：Top=0x1 / Left=0x2 / Right=0x4 / Bottom=0x8
+        e = self._edge_bits(self._resizing)
+        if e & 0x4: w = geo.width() + dx          # 右边
+        if e & 0x8: h = geo.height() + dy         # 下边
+        if e & 0x2:                               # 左边
             x = geo.x() + dx
             w = geo.width() - dx
-        if e & 0b0100:                            # top
+        if e & 0x1:                               # 上边
             y = geo.y() + dy
             h = geo.height() - dy
         mw, mh = self.minimumWidth(), self.minimumHeight()
         if w < mw:
-            if e & 0b0001: x -= (mw - w)
+            if e & 0x2: x -= (mw - w)
             w = mw
         if h < mh:
-            if e & 0b0100: y -= (mh - h)
+            if e & 0x1: y -= (mh - h)
             h = mh
         self.setGeometry(x, y, w, h)
 
