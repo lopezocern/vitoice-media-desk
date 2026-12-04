@@ -58,6 +58,7 @@ class TimelineRange(QWidget):
 
     changed = Signal(int, float, float)   # (段索引, 开始秒, 结束秒)
     picked = Signal(int)                  # 当前段切换
+    clicked = Signal(int)                 # 点击段（未拖动）→ 展开精确输入
 
     PAD = 16
     BAR_H = 12
@@ -72,10 +73,11 @@ class TimelineRange(QWidget):
         self._dur = max(1.0, float(duration or 0.0))
         self._segs: list[list[float]] = []
         self._cur = -1
-        self._view = (0.0, self._dur)   # 当前可视时间范围（窄段自动聚焦）
         self._drag: tuple[str, int] | None = None
         self._drag_x0 = 0.0
         self._drag_seg0: tuple[float, float] = (0.0, 0.0)
+        self._press_x: float | None = None
+        self._press_idx = -1
         self.setMinimumHeight(62)
         self.setMouseTracking(True)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
@@ -91,38 +93,13 @@ class TimelineRange(QWidget):
         self._segs = [[max(0.0, min(self._dur, float(a))),
                        max(0.0, min(self._dur, float(b)))] for a, b in segs]
         self._cur = cur if 0 <= cur < len(self._segs) else (0 if self._segs else -1)
-        self._ensure_view()
         self.update()
 
     def set_current(self, idx: int) -> None:
         if 0 <= idx < len(self._segs) and idx != self._cur:
             self._cur = idx
-            self._ensure_view()
             self.update()
             self.picked.emit(idx)
-
-    def _ensure_view(self) -> None:
-        """段太窄时自动放大到该段附近，否则显示全片。
-
-        10 秒的段放在 1 小时视频里只有 0.3% 宽度，手柄会叠在一起无法拖动，
-        因此按「段长占比 < 25%」判定为窄段并聚焦（两侧留白）。
-        """
-        if not (0 <= self._cur < len(self._segs)):
-            self._view = (0.0, self._dur)
-            return
-        s, e = self._segs[self._cur]
-        span = max(1e-6, e - s)
-        if span >= self._dur * 0.25:
-            self._view = (0.0, self._dur)
-            return
-        pad = max(span * 1.5, self._dur * 0.04)
-        v0, v1 = max(0.0, s - pad), min(self._dur, e + pad)
-        if v1 - v0 < span * 2.2:
-            if v0 <= 0.0:
-                v1 = min(self._dur, span * 3.2)
-            else:
-                v0 = max(0.0, v1 - span * 3.2)
-        self._view = (v0, v1)
 
     def set_segment(self, idx: int, start: float, end: float) -> None:
         """外部精确输入回写：只更新数据，不再发 changed 防循环。"""
@@ -161,7 +138,6 @@ class TimelineRange(QWidget):
                     nxt = [max(0.0, self._dur - target), self._dur]
         self._segs.append(nxt)
         self._cur = len(self._segs) - 1
-        self._ensure_view()
         self.update()
         self.picked.emit(self._cur)
         return self._cur
@@ -170,31 +146,21 @@ class TimelineRange(QWidget):
         if 0 <= idx < len(self._segs):
             self._segs.pop(idx)
             self._cur = max(0, min(self._cur, len(self._segs) - 1))
-            self._ensure_view()
             self.update()
             self.picked.emit(self._cur)
 
     def duration(self) -> float:
         return self._dur
 
-    def view(self) -> tuple[float, float]:
-        return self._view
-
-    def reset_view(self) -> None:
-        self._view = (0.0, self._dur)
-        self.update()
-
-    # ---- 坐标换算（基于可视范围）----
+    # ---- 坐标换算（始终映射整条视频）----
     def _x(self, t: float) -> float:
         w = max(self.width(), 1)
-        v0, v1 = self._view
-        return self.PAD + (t - v0) / max(1e-6, v1 - v0) * (w - 2 * self.PAD)
+        return self.PAD + t / max(1e-6, self._dur) * (w - 2 * self.PAD)
 
     def _t(self, x: float) -> float:
         w = max(self.width(), 1)
-        v0, v1 = self._view
         span = max(1.0, w - 2 * self.PAD)
-        return max(0.0, min(self._dur, v0 + (x - self.PAD) / span * (v1 - v0)))
+        return max(0.0, min(self._dur, (x - self.PAD) / span * self._dur))
 
     def _snap(self, t: float) -> float:
         return round(t / self.STEP) * self.STEP
@@ -207,7 +173,6 @@ class TimelineRange(QWidget):
         x0, x1 = self.PAD, max(self.PAD + 1, w - self.PAD)
         cy = 28.0
         bh = self.BAR_H
-        v0, v1 = self._view
 
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(QColor("#e8ecf6"))
@@ -247,15 +212,9 @@ class TimelineRange(QWidget):
         p.setPen(QColor("#9aa3bd"))
         half = (x1 - x0) / 2
         p.drawText(QRectF(x0, cy + 20, half, 16),
-                   Qt.AlignmentFlag.AlignLeft, _short_ts(v0))
+                   Qt.AlignmentFlag.AlignLeft, _short_ts(0.0))
         p.drawText(QRectF(x0 + half, cy + 20, half, 16),
-                   Qt.AlignmentFlag.AlignRight, _short_ts(v1))
-
-        focused = (v1 - v0) < self._dur - 0.01
-        if focused:
-            p.setPen(QColor("#b0b8cc"))
-            p.drawText(QRectF(x0, 2, (x1 - x0) * 0.6, 16),
-                       Qt.AlignmentFlag.AlignLeft, "聚焦中 · 双击看全片")
+                   Qt.AlignmentFlag.AlignRight, _short_ts(self._dur))
 
         if self._drag and 0 <= self._cur < len(self._segs):
             s, e = self._segs[self._cur]
@@ -270,6 +229,17 @@ class TimelineRange(QWidget):
         if not self._segs:
             return (None, -1)
         x = pos.x()
+        # 先判断指针落在哪一段色块内：落在段里就只操作这一段。
+        # 旧逻辑优先当前段的手柄，全片视图下相邻短段的边界只差十几像素，
+        # 点 #1 会被判成拖 #2 的左手柄。
+        for i, (s, e) in enumerate(self._segs):
+            if self._x(s) < x < self._x(e):
+                if abs(x - self._x(s)) <= self.HIT:
+                    return ("l", i)
+                if abs(x - self._x(e)) <= self.HIT:
+                    return ("r", i)
+                return ("move", i)
+        # 落在空白处：允许抓住任意段的边界手柄（窄段也能拖）
         order = list(range(len(self._segs)))
         if 0 <= self._cur < len(self._segs):
             order.remove(self._cur)
@@ -280,10 +250,6 @@ class TimelineRange(QWidget):
                 return ("l", i)
             if abs(x - self._x(e)) <= self.HIT:
                 return ("r", i)
-        for i in order:
-            s, e = self._segs[i]
-            if self._x(s) < x < self._x(e):
-                return ("move", i)
         return (None, -1)
 
     def mousePressEvent(self, ev) -> None:
@@ -298,6 +264,8 @@ class TimelineRange(QWidget):
         self._drag = (kind, idx)
         self._drag_x0 = self._t(ev.position().x())
         self._drag_seg0 = tuple(self._segs[idx])
+        self._press_x = ev.position().x()
+        self._press_idx = idx
         self.setCursor(Qt.CursorShape.ClosedHandCursor
                        if kind == "move" else Qt.CursorShape.SizeHorCursor)
         self.update()
@@ -328,20 +296,21 @@ class TimelineRange(QWidget):
 
     def mouseReleaseEvent(self, ev) -> None:
         if self._drag:
+            moved = (self._press_x is not None
+                     and abs(ev.position().x() - self._press_x) >= 3)
             self._drag = None
             kind, idx = self._hit(ev.position())
             self.setCursor(
                 Qt.CursorShape.SizeHorCursor if kind in ("l", "r")
                 else Qt.CursorShape.OpenHandCursor if kind == "move"
                 else Qt.CursorShape.ArrowCursor)
-            self._ensure_view()   # 拖出可视范围后重新聚焦
             self.update()
+            # 只是单击（没拖动）→ 通知外层展开精确输入
+            if not moved and self._press_idx >= 0:
+                self.clicked.emit(self._press_idx)
+        self._press_x = None
+        self._press_idx = -1
         super().mouseReleaseEvent(ev)
-
-    def mouseDoubleClickEvent(self, ev) -> None:
-        """双击恢复全片视图。"""
-        self.reset_view()
-        super().mouseDoubleClickEvent(ev)
 
     def keyPressEvent(self, ev) -> None:
         if not (0 <= self._cur < len(self._segs)):
@@ -467,7 +436,7 @@ class CutDialog(QDialog):
         lay.setSpacing(10)
 
         head = QHBoxLayout()
-        tip = QLabel("拖两端手柄调起止，拖色块中间整体平移；键盘 ←/→ 微调。")
+        tip = QLabel("时间轴固定显示整条视频：拖两端手柄粗调，点击色块可精确输入。")
         tip.setStyleSheet("color:#8b93ab;font-size:12px;")
         head.addWidget(tip)
         head.addStretch(1)
@@ -481,6 +450,7 @@ class CutDialog(QDialog):
         self.timeline = TimelineRange(self._dur if self._dur > 0 else 60.0)
         self.timeline.changed.connect(self._on_timeline_changed)
         self.timeline.picked.connect(self._on_picked)
+        self.timeline.clicked.connect(self._on_timeline_clicked)
         lay.addWidget(self.timeline)
 
         self._chip_box = QWidget()
@@ -519,7 +489,7 @@ class CutDialog(QDialog):
         self._fine_btn.setCheckable(True)
         self._fine_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._fine_btn.setToolTip("展开后可输入到秒，或从剪贴板批量粘贴")
-        self._fine_btn.toggled.connect(self._fine.setVisible)
+        self._fine_btn.toggled.connect(self._on_fine_toggled)
         self._tot_lbl = QLabel("")
         self._tot_lbl.setStyleSheet("color:#8b93ab;font-size:12px;")
         ok = QPushButton("确定")
@@ -599,7 +569,24 @@ class CutDialog(QDialog):
         self.timeline.set_current(idx)
         for i, b in enumerate(self._chip_btns):
             b.setChecked(i == self.timeline.current())
+        # 点段标签 → 直接展开秒级输入，光看标签改不了时间
+        self._show_fine()
+
+    def _on_timeline_clicked(self, idx: int) -> None:
+        """时间轴上单击色块（未拖动）：选中该段并展开精确输入。"""
+        self._pick(idx)
+
+    def _on_fine_toggled(self, on: bool) -> None:
+        self._fine.setVisible(on)
+        # 精确输入行占一行高度，展开/收起时同步窗口高度
+        self.resize(self.width(), 372 if on else 330)
+
+    def _show_fine(self) -> None:
+        """展开精确输入，同步当前段数值并选中开始时间，方便直接键入。"""
+        if not self._fine_btn.isChecked():
+            self._fine_btn.setChecked(True)   # 触发 _on_fine_toggled
         self._sync_fine()
+        self._sf.focus_secs()
 
     def _add_seg(self) -> None:
         self.timeline.add_segment()

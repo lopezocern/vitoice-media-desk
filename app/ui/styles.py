@@ -81,6 +81,7 @@ QPushButton#Primary:pressed{background:#3943b3;}
 QPushButton#Primary:disabled{background:#b9bfdf;color:#eef1f8;}
 QPushButton#Ghost{background:#ffffff;color:#3a4256;border:1px solid #d3dae8;border-radius:9px;padding:7px 14px;}
 QPushButton#Ghost:hover{border-color:#4f5bd5;color:#4f5bd5;background:#f6f7fe;}
+QPushButton#Ghost:checked{background:#eef0fd;border-color:#4f5bd5;color:#4f5bd5;}
 QComboBox,QSpinBox,QLineEdit,QPlainTextEdit{background:#ffffff;border:1px solid #d3dae8;border-radius:9px;padding:6px 11px;font-size:13px;color:#1c2333;}
 QComboBox:hover,QSpinBox:hover,QLineEdit:hover,QPlainTextEdit:hover{border-color:#aeb7d8;}
 QComboBox:focus,QSpinBox:focus,QLineEdit:focus,QPlainTextEdit:focus{border-color:#4f5bd5;}

@@ -108,3 +108,8 @@ class TimeField(QWidget):
             return False
         self.set_secs(sec)
         return True
+
+    def focus_secs(self) -> None:
+        """焦点落到「时」栏并全选，便于直接键入完整时间。"""
+        self._h.setFocus()
+        self._h.selectAll()
