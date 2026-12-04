@@ -133,13 +133,32 @@ class TimelineRange(QWidget):
             self.update()
 
     def add_segment(self) -> int:
+        """新增一段：优先接在最后一段之后；片尾没空间就放进最大空白处。
+
+        旧逻辑在片尾剩余不足时会固定放在「片尾前 10 秒」，与已有段重叠，
+        多段连续切割时每加一段都要手动拖开。
+        """
+        target = max(self.MIN_LEN, min(10.0, self._dur * 0.1))
         if not self._segs:
-            nxt = [0.0, min(self._dur, 10.0)]
+            nxt = [0.0, min(self._dur, target)]
         else:
             tail = max(e for _s, e in self._segs)
-            nxt = [tail, min(self._dur, tail + 10.0)]
-            if nxt[1] - nxt[0] < self.MIN_LEN:
-                nxt = [max(0.0, self._dur - 10.0), self._dur]
+            if self._dur - tail >= self.MIN_LEN:
+                nxt = [tail, min(self._dur, tail + target)]
+            else:
+                gaps: list[tuple[float, float, float]] = []
+                prev = 0.0
+                for s, e in sorted(self._segs):
+                    if s - prev > self.MIN_LEN:
+                        gaps.append((s - prev, prev, s))
+                    prev = max(prev, e)
+                if self._dur - prev > self.MIN_LEN:
+                    gaps.append((self._dur - prev, prev, self._dur))
+                if gaps:
+                    _gap, gs, ge = max(gaps, key=lambda x: x[0])
+                    nxt = [gs, min(ge, gs + target)]
+                else:
+                    nxt = [max(0.0, self._dur - target), self._dur]
         self._segs.append(nxt)
         self._cur = len(self._segs) - 1
         self._ensure_view()
