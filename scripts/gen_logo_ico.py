@@ -1,28 +1,32 @@
-"""从品牌 logo 生成多分辨率 ico（16/24/32/48/64/128/256），供 exe/文件/任务栏图标使用。
+"""从品牌 logo 生成多分辨率 ico（16/20/24/32/40/48/64/128/256），供 exe/文件/任务栏图标使用。
 
 压缩使用 PNG 存储（Vista+ 均支持 PNG-in-ICO），逐尺寸平滑缩放保留品牌 V 图形。
+
+注意：ICO 目录项里的宽高必须写成真实像素（256 按规范写 0）。此前这里恒写 0，
+所有尺寸都被声明成 256×256，资源管理器取 16×16 的图当 256 用，图标糊成一团。
 """
 from __future__ import annotations
 
 import struct
 import sys
-from io import BytesIO
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 SRC = ROOT / "app" / "assets" / "logo.png"
 OUT_ICO = ROOT / "app" / "assets" / "logo.ico"
-SIZES = (16, 24, 32, 48, 64, 128, 256)
+SIZES = (16, 20, 24, 32, 40, 48, 64, 128, 256)
 
 
-def write_ico(pngs: list[bytes], path: Path) -> None:
-    header = struct.pack("<HHH", 0, 1, len(pngs))
-    offset = 6 + 16 * len(pngs)
+def write_ico(items: list[tuple[int, bytes]], path: Path) -> None:
+    """items: [(边长, PNG 字节)]，目录项宽高写真实值（256 记作 0）。"""
+    header = struct.pack("<HHH", 0, 1, len(items))
+    offset = 6 + 16 * len(items)
     entries = bytearray()
-    for png in pngs:
-        entries += struct.pack("<BBBBHHII", 0, 0, 0, 0, 0, 32, len(png), offset)
+    for size, png in items:
+        dim = 0 if size >= 256 else size
+        entries += struct.pack("<BBBBHHII", dim, dim, 0, 0, 1, 32, len(png), offset)
         offset += len(png)
-    path.write_bytes(header + bytes(entries) + b"".join(pngs))
+    path.write_bytes(header + bytes(entries) + b"".join(png for _s, png in items))
 
 
 def png_bytes(img) -> bytes:
@@ -55,8 +59,8 @@ def main() -> None:
     src = src.copy((src.width() - edge) // 2, (src.height() - edge) // 2, edge, edge)
 
     pngs = [
-        png_bytes(src.scaled(s, s, Qt.AspectRatioMode.IgnoreAspectRatio,
-                             Qt.TransformationMode.SmoothTransformation).toImage())
+        (s, png_bytes(src.scaled(s, s, Qt.AspectRatioMode.IgnoreAspectRatio,
+                                 Qt.TransformationMode.SmoothTransformation).toImage()))
         for s in SIZES
     ]
     write_ico(pngs, OUT_ICO)

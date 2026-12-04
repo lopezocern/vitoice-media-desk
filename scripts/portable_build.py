@@ -74,8 +74,9 @@ def build(venv: Path):
 
 
 def stage_ffmpeg():
-    if DIST.exists():
-        shutil.rmtree(DIST, ignore_errors=True)
+    # 只清 ffmpeg 子目录：整个 DIST 里还有 PyInstaller 刚打好的 exe 与 _internal
+    if (DIST / "ffmpeg").exists():
+        shutil.rmtree(DIST / "ffmpeg", ignore_errors=True)
     sys.path.insert(0, str(ROOT / "scripts"))
     from fetch_ffmpeg import fetch_ffmpeg
     fetch_ffmpeg(DIST / "ffmpeg" / "bin")
