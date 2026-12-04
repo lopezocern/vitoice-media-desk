@@ -14,8 +14,9 @@ from PySide6.QtCore import QEvent, QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QPainter, QPen
 from PySide6.QtWidgets import (
     QApplication, QComboBox, QDialog, QFileDialog, QFormLayout, QFrame,
-    QHBoxLayout, QLabel, QMessageBox, QProgressBar, QPushButton,
-    QScrollArea, QSlider, QSpinBox, QToolButton, QVBoxLayout, QWidget,
+    QHBoxLayout, QInputDialog, QLabel, QMessageBox, QProgressBar,
+    QPushButton, QScrollArea, QSlider, QSpinBox, QToolButton, QVBoxLayout,
+    QWidget,
 )
 
 from .. import env as appenv
@@ -48,6 +49,28 @@ def _dur_text(sec: float) -> str:
         return f"{m}m{s2:02d}s"
     h, m2 = divmod(m, 60)
     return f"{h}h{m2:02d}m"
+
+
+def split_even(duration: float, step: float) -> list[list[float]]:
+    """把整条视频按 step 秒等分，返回 [[起, 止], ...]（秒）。
+
+    末段不足 step 也保留；但如果末段不足 1 秒，就并入前一段，
+    避免出现四舍五入后起止相同、切割直接失败的碎片。
+    """
+    step = max(1.0, float(step))
+    total = max(0.0, float(duration))
+    if total <= 0:
+        return []
+    segs: list[list[float]] = []
+    t = 0.0
+    while total - t > step:
+        segs.append([t, t + step])
+        t += step
+    segs.append([t, total])
+    if len(segs) > 1 and segs[-1][1] - segs[-1][0] < 1.0:
+        segs[-2][1] = total
+        segs.pop()
+    return segs
 
 
 class TimelineRange(QWidget):
@@ -183,7 +206,7 @@ class TimelineRange(QWidget):
         p.setClipRect(QRectF(x0, 0, x1 - x0, self.height()))
         for i, (s, e) in enumerate(self._segs):
             xs, xe = self._x(s), self._x(e)
-            body = QRectF(xs, cy - bh / 2, max(3.0, xe - xs), bh)
+            body = QRectF(xs, cy - bh / 2, max(1.0, xe - xs), bh)
             if i == self._cur:
                 fill = QColor("#4f5bd5")
                 fill.setAlpha(64)
@@ -422,12 +445,15 @@ class CutRow(QWidget):
 class CutDialog(QDialog):
     """时间段编辑对话框：拖动时间轴选起止，精确输入作为可选辅助。"""
 
+    MAX_CHIPS = 8   # 超过这个段数就收起逐个标签，只显示汇总
+
     def __init__(self, parent, existing: list[list[str]], duration: float = 0.0):
         super().__init__(parent)
         self.setWindowTitle("设置切割时间段")
         self._dur = float(duration or 0.0)
         self._result: list[list[str]] = []
         self._chip_btns: list[QPushButton] = []
+        self._chip_hint: QLabel | None = None
         self._build(existing)
 
     def _build(self, existing: list[list[str]]) -> None:
@@ -490,6 +516,26 @@ class CutDialog(QDialog):
         self._fine_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._fine_btn.setToolTip("展开后可输入到秒，或从剪贴板批量粘贴")
         self._fine_btn.toggled.connect(self._on_fine_toggled)
+
+        # 等分：按固定秒数把整条视频切成等长片段（15 秒一段 → N 段）
+        self._split_lbl = QLabel("等分每段")
+        self._split_lbl.setStyleSheet("color:#5b6478;font-size:12px;")
+        self._step = QSpinBox()
+        self._step.setRange(1, 36000)
+        self._step.setSuffix(" 秒")
+        self._step.setFixedWidth(90)
+        self._step.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._step.setToolTip("按这个秒数把整条视频等分，例如 15 秒")
+        self._step.setValue(int(AppConfig.instance().get_cut("split_secs") or 15))
+        self._step.valueChanged.connect(self._on_step_changed)
+        self._split_btn = QPushButton("全片等分")
+        self._split_btn.setObjectName("Ghost")
+        self._split_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._split_btn.setToolTip("清空当前段，改成从 0 到片尾、每段固定秒数")
+        self._split_btn.clicked.connect(self._split_even)
+        self._split_hint = QLabel("")
+        self._split_hint.setStyleSheet("color:#8b93ab;font-size:12px;")
+
         self._tot_lbl = QLabel("")
         self._tot_lbl.setStyleSheet("color:#8b93ab;font-size:12px;")
         ok = QPushButton("确定")
@@ -499,6 +545,11 @@ class CutDialog(QDialog):
         cancel.setObjectName("Ghost")
         cancel.clicked.connect(self.reject)
         bar.addWidget(self._fine_btn)
+        bar.addSpacing(6)
+        bar.addWidget(self._split_lbl)
+        bar.addWidget(self._step)
+        bar.addWidget(self._split_btn)
+        bar.addWidget(self._split_hint)
         bar.addStretch(1)
         bar.addWidget(self._tot_lbl)
         bar.addWidget(cancel)
@@ -519,6 +570,7 @@ class CutDialog(QDialog):
         self._sync_fine()
         self._refresh_totals()
         self._update_size()
+        self._on_step_changed()
 
     def _update_size(self) -> None:
         self.resize(820, 330)
@@ -539,24 +591,31 @@ class CutDialog(QDialog):
 
     def _rebuild_chips(self) -> None:
         self._clear_chips()
+        self._chip_hint = None
         segs = self.timeline.segments()
         cur = self.timeline.current()
-        for i, (s, e) in enumerate(segs):
-            btn = QPushButton(self._chip_text(i, s, e))
-            btn.setObjectName("SegChip")
-            btn.setCheckable(True)
-            btn.setChecked(i == cur)
-            btn.setCursor(Qt.CursorShape.PointingHandCursor)
-            btn.clicked.connect(lambda _=False, k=i: self._pick(k))
-            x = QToolButton()
-            x.setText("×")
-            x.setObjectName("ChipClose")
-            x.setCursor(Qt.CursorShape.PointingHandCursor)
-            x.setToolTip("删除此段")
-            x.clicked.connect(lambda _=False, k=i: self._remove_seg(k))
-            self._chip_lay.addWidget(btn)
-            self._chip_lay.addWidget(x)
-            self._chip_btns.append(btn)
+        if len(segs) > self.MAX_CHIPS:
+            # 等分成几十上百段时逐个标签会撑爆弹窗，改成一句汇总
+            self._chip_hint = QLabel(self._chip_summary())
+            self._chip_hint.setStyleSheet("color:#5b6478;font-size:12px;")
+            self._chip_lay.addWidget(self._chip_hint)
+        else:
+            for i, (s, e) in enumerate(segs):
+                btn = QPushButton(self._chip_text(i, s, e))
+                btn.setObjectName("SegChip")
+                btn.setCheckable(True)
+                btn.setChecked(i == cur)
+                btn.setCursor(Qt.CursorShape.PointingHandCursor)
+                btn.clicked.connect(lambda _=False, k=i: self._pick(k))
+                x = QToolButton()
+                x.setText("×")
+                x.setObjectName("ChipClose")
+                x.setCursor(Qt.CursorShape.PointingHandCursor)
+                x.setToolTip("删除此段")
+                x.clicked.connect(lambda _=False, k=i: self._remove_seg(k))
+                self._chip_lay.addWidget(btn)
+                self._chip_lay.addWidget(x)
+                self._chip_btns.append(btn)
         add = QPushButton("+ 添加")
         add.setObjectName("Ghost")
         add.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -564,6 +623,14 @@ class CutDialog(QDialog):
         add.clicked.connect(self._add_seg)
         self._chip_lay.addWidget(add)
         self._chip_lay.addStretch(1)
+
+    def _chip_summary(self) -> str:
+        segs = self.timeline.segments()
+        if not segs:
+            return ""
+        first = segs[0][1] - segs[0][0]
+        return (f"共 {len(segs)} 段 · 每段 {_dur_text(first)}"
+                "（逐段标签已收起，点色块可微调）")
 
     def _pick(self, idx: int) -> None:
         self.timeline.set_current(idx)
@@ -594,6 +661,42 @@ class CutDialog(QDialog):
         self._sync_fine()
         self._refresh_totals()
 
+    # ---- 等分 ----
+    def _on_step_changed(self, *_args) -> None:
+        if self._dur <= 0:
+            self._split_btn.setEnabled(False)
+            self._split_hint.setText("源时长未知")
+            return
+        self._split_btn.setEnabled(True)
+        n = len(split_even(self._dur, self._step.value()))
+        self._split_hint.setText(f"→ {n} 段")
+
+    def _split_even(self) -> None:
+        """按固定秒数把整条视频等分：0 ~ 片尾，每段 step 秒。"""
+        if self._dur <= 0:
+            QMessageBox.information(
+                self, "源时长未知",
+                "没有探测到视频时长，无法等分；请用拖动或精确输入设置。")
+            return
+        step = self._step.value()
+        segs = split_even(self._dur, step)
+        if not segs:
+            return
+        if len(segs) > 60:
+            yes = QMessageBox.question(
+                self, "等分切割",
+                f"整条视频将切成 {len(segs)} 段（每段 {step} 秒），"
+                f"输出 {len(segs)} 个文件。继续吗？",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.Yes)
+            if yes != QMessageBox.StandardButton.Yes:
+                return
+        AppConfig.instance().update_section("cut", {"split_secs": step})
+        self.timeline.set_segments(segs, 0)
+        self._rebuild_chips()
+        self._sync_fine()
+        self._refresh_totals()
+
     def _remove_seg(self, idx: int) -> None:
         if len(self.timeline.segments()) <= 1:
             QMessageBox.information(self, "提示", "至少保留一段。")
@@ -607,6 +710,8 @@ class CutDialog(QDialog):
     def _on_timeline_changed(self, idx: int, s: float, e: float) -> None:
         if 0 <= idx < len(self._chip_btns):
             self._chip_btns[idx].setText(self._chip_text(idx, s, e))
+        if self._chip_hint is not None:
+            self._chip_hint.setText(self._chip_summary())
         self._sync_fine()
         self._refresh_totals()
 
@@ -634,7 +739,10 @@ class CutDialog(QDialog):
         segs = self.timeline.segments()
         if 0 <= i < len(segs) and i < len(self._chip_btns):
             self._chip_btns[i].setText(self._chip_text(i, *segs[i]))
+        if self._chip_hint is not None:
+            self._chip_hint.setText(self._chip_summary())
         self._refresh_totals()
+
 
     def _refresh_totals(self) -> None:
         segs = self.timeline.segments()
@@ -759,7 +867,7 @@ class CutPage(QWidget):
         blay.addLayout(head)
 
         self.dropbox = DropBox("把多个视频拖到这里，或点击添加",
-                               "支持批量 · 每个文件可设置多段时间段")
+                               "支持批量 · 可按秒等分全片，也可逐个设置时间段")
         self.dropbox.clicked.connect(self._pick_files)
         self.dropbox.files_dropped.connect(self.add_files)
         blay.addWidget(self.dropbox)
@@ -906,6 +1014,10 @@ class CutPage(QWidget):
         self.stop_btn = QPushButton("停止本轮")
         self.stop_btn.setObjectName("Ghost")
         self.stop_btn.clicked.connect(self._stop_all)
+        self.split_btn = QPushButton("等分切割")
+        self.split_btn.setObjectName("Ghost")
+        self.split_btn.setToolTip("列表内每个文件按固定秒数等分整片，例如 15 秒一段")
+        self.split_btn.clicked.connect(self._batch_split)
         self.add_btn = QPushButton("追加文件")
         self.add_btn.setObjectName("Ghost")
         self.add_btn.clicked.connect(self._pick_files)
@@ -913,6 +1025,7 @@ class CutPage(QWidget):
         self.start_btn.setObjectName("Primary")
         self.start_btn.clicked.connect(self._start)
         actions.addWidget(self.stop_btn)
+        actions.addWidget(self.split_btn)
         actions.addWidget(self.add_btn)
         actions.addWidget(self.start_btn)
         outer.addLayout(actions)
@@ -1033,9 +1146,60 @@ class CutPage(QWidget):
             self._segments[key] = segs
             row = self._rows.get(key)
             if row:
-                row.set_segments_text(f"{len(segs)} 段 · " + " / ".join(
-                    f"{s}~{e}" for s, e in segs))
+                row.set_segments_text(self._segments_text(segs))
             self._refresh_summary()
+
+    @staticmethod
+    def _segments_text(segs: list[list[str]]) -> str:
+        """任务行时间段摘要：段数多时只给首尾，避免整行被撑高。"""
+        if not segs:
+            return ""
+        if len(segs) > 6:
+            return f"{len(segs)} 段（等分）· {segs[0][0]}–{segs[-1][1]}"
+        return f"{len(segs)} 段 · " + " / ".join(f"{s}~{e}" for s, e in segs)
+
+    def _batch_split(self) -> None:
+        """批量等分：列表内每个文件按同一秒数把整片切开。"""
+        if not self._tasks:
+            QMessageBox.information(self, "提示", "请先添加要切割的视频。")
+            return
+        if any(t is not None and t.status == RUNNING for t in self._tasks.values()):
+            QMessageBox.information(self, "提示", "正在切割中，请先停止。")
+            return
+        cfg = AppConfig.instance()
+        default = int(cfg.get_cut("split_secs") or 15)
+        secs, ok = QInputDialog.getInt(
+            self, "等分切割", "每隔几秒切一段（对列表内全部文件生效）：",
+            default, 1, 36000, 1)
+        if not ok:
+            return
+        cfg.update_section("cut", {"split_secs": secs})
+        done, skipped = 0, []
+        for key in list(self._tasks):
+            dur = self._durations.get(key) or 0.0
+            if dur <= 0:
+                try:
+                    dur = (appenv.probe_duration_ms(Path(key)) or 0) / 1000.0
+                except Exception:
+                    dur = 0.0
+                if dur > 0:
+                    self._durations[key] = dur
+            if dur <= 0:
+                skipped.append(Path(key).name)
+                continue
+            segs = [[fmt_secs(int(round(s))), fmt_secs(int(round(e)))]
+                    for s, e in split_even(dur, secs)]
+            self._segments[key] = segs
+            row = self._rows.get(key)
+            if row is not None:
+                row.set_segments_text(self._segments_text(segs))
+            done += 1
+        msg = f"已按每段 {secs} 秒为 {done} 个文件设置时间段，点「开始切割」执行。"
+        if skipped:
+            msg += "\n\n未能读取时长，已跳过：\n" + "\n".join(skipped[:5])
+            if len(skipped) > 5:
+                msg += f"\n…… 共 {len(skipped)} 个"
+        QMessageBox.information(self, "等分切割", msg)
 
     # ---- 运行 ----
     def _start(self) -> None:

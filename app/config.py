@@ -42,6 +42,7 @@ DEFAULTS: dict[str, Any] = {
         "crf": 18,
         "preset": "fast",
         "suffix": "_cut",              # 每段时间输出命名后缀（实际 <stem>_<i><ext>）
+        "split_secs": 15,              # 等分切割：每段秒数（弹窗与批量按钮共用）
     },
     "concat": {
         "mode": "copy",                # copy=快速流复制 / reencode=精确重编码
