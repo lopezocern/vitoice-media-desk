@@ -88,7 +88,8 @@ class TimelineRange(QWidget):
     HANDLE_W = 8
     HANDLE_H = 34
     HIT = 11
-    MIN_LEN = 1.0   # 输出精确到秒，短于 1 秒的段四舍五入后就是 0 秒，直接判无效
+    MIN_LEN = 1.0            # 输出精确到秒，短于 1 秒的段四舍五入后就是 0 秒，直接判无效
+    MIN_HANDLE_GAP = 12      # 当前段两枚手柄的最小显示间距（秒数再短也要能看到两个柄）
     STEP = 0.1
 
     def __init__(self, duration: float, parent=None):
@@ -219,7 +220,10 @@ class TimelineRange(QWidget):
         p.save()
         p.setClipRect(QRectF(x0, 0, x1 - x0, self.height()))
         for i, (s, e) in enumerate(self._segs):
-            xs, xe = self._x(s), self._x(e)
+            if i == self._cur:
+                xs, xe = self._display_handles()
+            else:
+                xs, xe = self._x(s), self._x(e)
             body = QRectF(xs, cy - bh / 2, max(1.0, xe - xs), bh)
             if i == self._cur:
                 fill = QColor("#4f5bd5")
@@ -232,26 +236,15 @@ class TimelineRange(QWidget):
             p.drawRoundedRect(body, 5, 5)
 
         if 0 <= self._cur < len(self._segs):
-            s, e = self._segs[self._cur]
-            xs, xe = self._x(s), self._x(e)
-            if xe - xs <= self.HANDLE_W:
-                # 窄段的两个手柄会叠成一枚，画成单枚胶囊：整段可拖
-                cx = (xs + xe) / 2
+            # 窄段也按最小间距把两枚手柄分开放，保证「两个柄确定范围」
+            for xt in self._display_handles():
                 p.setPen(QPen(QColor("#4f5bd5"), 1.4))
                 p.setBrush(QColor("#ffffff"))
                 p.drawRoundedRect(
-                    QRectF(cx - 5, cy - self.HANDLE_H / 2, 10, self.HANDLE_H), 5, 5)
+                    QRectF(xt - self.HANDLE_W / 2, cy - self.HANDLE_H / 2,
+                           self.HANDLE_W, self.HANDLE_H), 4, 4)
                 p.setPen(QPen(QColor("#4f5bd5"), 2))
-                p.drawLine(QPointF(cx, cy - 7), QPointF(cx, cy + 7))
-            else:
-                for xt in (xs, xe):
-                    p.setPen(QPen(QColor("#4f5bd5"), 1.4))
-                    p.setBrush(QColor("#ffffff"))
-                    p.drawRoundedRect(
-                        QRectF(xt - self.HANDLE_W / 2, cy - self.HANDLE_H / 2,
-                               self.HANDLE_W, self.HANDLE_H), 4, 4)
-                    p.setPen(QPen(QColor("#4f5bd5"), 2))
-                    p.drawLine(QPointF(xt, cy - 7), QPointF(xt, cy + 7))
+                p.drawLine(QPointF(xt, cy - 7), QPointF(xt, cy + 7))
         p.restore()
 
         f = QFont(self.font())
@@ -273,29 +266,53 @@ class TimelineRange(QWidget):
                        f"  ({_dur_text(e - s)})")
 
     # ---- 交互 ----
+    def _display_handles(self) -> tuple[float, float]:
+        """当前段两枚手柄的绘制 x。
+
+        段太短时真实两端只差一两像素，两枚手柄会叠成一枚；这里以段中心为
+        基准向两侧撑开到最小间距，界面上始终是「两个柄确定一个范围」。
+        拖动按位移增量换算时间，撑开不会造成起点跳变。
+        """
+        s, e = self._segs[self._cur]
+        xs, xe = self._x(s), self._x(e)
+        gap = self.MIN_HANDLE_GAP
+        if xe - xs >= gap:
+            return (xs, xe)
+        w = max(self.width(), 1)
+        c = (xs + xe) / 2
+        c = min(max(c, self.PAD + gap / 2), w - self.PAD - gap / 2)
+        return (c - gap / 2, c + gap / 2)
+
     def _hit(self, pos) -> tuple[str | None, int]:
         if not self._segs:
             return (None, -1)
         x = pos.x()
-        # 先判断指针落在哪一段色块内：落在段里就只操作这一段。
-        # 旧逻辑优先当前段的手柄，全片视图下相邻短段的边界只差十几像素，
-        # 点 #1 会被判成拖 #2 的左手柄。
+        # 当前段优先：手柄可能是撑开画的，先按显示位置判定
+        if 0 <= self._cur < len(self._segs):
+            hx_l, hx_r = self._display_handles()
+            dl, dr = abs(x - hx_l), abs(x - hx_r)
+            if dl <= self.HIT or dr <= self.HIT:
+                # 两枚手柄的命中区重叠（窄段）时按最近的柄分派，左右都能拉
+                if dl <= self.HIT and dr <= self.HIT:
+                    return ("r", self._cur) if dr < dl else ("l", self._cur)
+                return ("l", self._cur) if dl <= self.HIT else ("r", self._cur)
+            if hx_l < x < hx_r:
+                return ("move", self._cur)
+        # 其它段：落在色块内就只操作这一段（避免相邻短段的边界互相抢点击）
         for i, (s, e) in enumerate(self._segs):
+            if i == self._cur:
+                continue
             xs, xe = self._x(s), self._x(e)
             if xs < x < xe:
                 if xe - xs <= self.HANDLE_W:
-                    return ("move", i)   # 窄段：单枚胶囊，整段拖
+                    return ("move", i)
                 if abs(x - xs) <= self.HIT:
                     return ("l", i)
                 if abs(x - xe) <= self.HIT:
                     return ("r", i)
                 return ("move", i)
         # 落在空白处：允许抓住任意段的边界手柄（窄段也能拖）
-        order = list(range(len(self._segs)))
-        if 0 <= self._cur < len(self._segs):
-            order.remove(self._cur)
-            order.insert(0, self._cur)
-        # 窄到手柄重叠的段：拖任一侧都会被最短长度卡住，改成整段平移
+        order = [i for i in range(len(self._segs)) if i != self._cur]
         for i in order:
             s, e = self._segs[i]
             xs, xe = self._x(s), self._x(e)
@@ -336,17 +353,18 @@ class TimelineRange(QWidget):
                 else Qt.CursorShape.ArrowCursor)
             return
         kind, idx = self._drag
-        t = self._t(ev.position().x())
+        d = self._t(ev.position().x()) - self._drag_x0
         s0, e0 = self._drag_seg0
+        # 按位移增量换算（而非指针绝对位置）：手柄可能被撑开绘制，增量不会跳变
         if kind == "l":
-            self._segs[idx][0] = self._snap(min(max(0.0, t), e0 - self.MIN_LEN))
+            self._segs[idx][0] = self._snap(
+                min(max(0.0, s0 + d), e0 - self.MIN_LEN))
         elif kind == "r":
             self._segs[idx][1] = self._snap(
-                max(min(self._dur, t), s0 + self.MIN_LEN))
+                max(min(self._dur, e0 + d), s0 + self.MIN_LEN))
         else:
             length = e0 - s0
-            s = self._snap(min(max(0.0, s0 + (t - self._drag_x0)),
-                               self._dur - length))
+            s = self._snap(min(max(0.0, s0 + d), self._dur - length))
             self._segs[idx] = [s, self._snap(s + length)]
         self.update()
         self.changed.emit(idx, *self._segs[idx])
