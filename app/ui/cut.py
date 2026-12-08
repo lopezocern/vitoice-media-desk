@@ -88,7 +88,7 @@ class TimelineRange(QWidget):
     HANDLE_W = 8
     HANDLE_H = 34
     HIT = 11
-    MIN_LEN = 0.3
+    MIN_LEN = 1.0   # 输出精确到秒，短于 1 秒的段四舍五入后就是 0 秒，直接判无效
     STEP = 0.1
 
     def __init__(self, duration: float, parent=None):
@@ -113,10 +113,26 @@ class TimelineRange(QWidget):
         return self._cur
 
     def set_segments(self, segs: list[list[float]], cur: int = 0) -> None:
-        self._segs = [[max(0.0, min(self._dur, float(a))),
-                       max(0.0, min(self._dur, float(b)))] for a, b in segs]
+        self._segs = [self._norm(a, b) for a, b in segs]
         self._cur = cur if 0 <= cur < len(self._segs) else (0 if self._segs else -1)
         self.update()
+
+    def _norm(self, a: float, b: float) -> list[float]:
+        """夹到片长内，并把起止不足最短长度的段补足。
+
+        精确输入允许把开始改成和结束同一个值，之前会留下 0 秒的段：
+        两个手柄重叠成一枚、拖也拖不动，只能靠重开弹窗恢复。
+        """
+        s = max(0.0, min(self._dur, float(a)))
+        e = max(0.0, min(self._dur, float(b)))
+        if s > e:
+            s, e = e, s
+        if e - s < self.MIN_LEN:
+            if s + self.MIN_LEN <= self._dur:
+                e = s + self.MIN_LEN
+            else:
+                s = max(0.0, e - self.MIN_LEN)
+        return [s, e]
 
     def set_current(self, idx: int) -> None:
         if 0 <= idx < len(self._segs) and idx != self._cur:
@@ -127,9 +143,7 @@ class TimelineRange(QWidget):
     def set_segment(self, idx: int, start: float, end: float) -> None:
         """外部精确输入回写：只更新数据，不再发 changed 防循环。"""
         if 0 <= idx < len(self._segs):
-            s = max(0.0, min(self._dur, float(start)))
-            e = max(0.0, min(self._dur, float(end)))
-            self._segs[idx] = [min(s, e), max(s, e)]
+            self._segs[idx] = self._norm(start, end)
             self.update()
 
     def add_segment(self) -> int:
@@ -219,14 +233,25 @@ class TimelineRange(QWidget):
 
         if 0 <= self._cur < len(self._segs):
             s, e = self._segs[self._cur]
-            for xt in (self._x(s), self._x(e)):
+            xs, xe = self._x(s), self._x(e)
+            if xe - xs <= self.HANDLE_W:
+                # 窄段的两个手柄会叠成一枚，画成单枚胶囊：整段可拖
+                cx = (xs + xe) / 2
                 p.setPen(QPen(QColor("#4f5bd5"), 1.4))
                 p.setBrush(QColor("#ffffff"))
                 p.drawRoundedRect(
-                    QRectF(xt - self.HANDLE_W / 2, cy - self.HANDLE_H / 2,
-                           self.HANDLE_W, self.HANDLE_H), 4, 4)
+                    QRectF(cx - 5, cy - self.HANDLE_H / 2, 10, self.HANDLE_H), 5, 5)
                 p.setPen(QPen(QColor("#4f5bd5"), 2))
-                p.drawLine(QPointF(xt, cy - 7), QPointF(xt, cy + 7))
+                p.drawLine(QPointF(cx, cy - 7), QPointF(cx, cy + 7))
+            else:
+                for xt in (xs, xe):
+                    p.setPen(QPen(QColor("#4f5bd5"), 1.4))
+                    p.setBrush(QColor("#ffffff"))
+                    p.drawRoundedRect(
+                        QRectF(xt - self.HANDLE_W / 2, cy - self.HANDLE_H / 2,
+                               self.HANDLE_W, self.HANDLE_H), 4, 4)
+                    p.setPen(QPen(QColor("#4f5bd5"), 2))
+                    p.drawLine(QPointF(xt, cy - 7), QPointF(xt, cy + 7))
         p.restore()
 
         f = QFont(self.font())
@@ -256,10 +281,13 @@ class TimelineRange(QWidget):
         # 旧逻辑优先当前段的手柄，全片视图下相邻短段的边界只差十几像素，
         # 点 #1 会被判成拖 #2 的左手柄。
         for i, (s, e) in enumerate(self._segs):
-            if self._x(s) < x < self._x(e):
-                if abs(x - self._x(s)) <= self.HIT:
+            xs, xe = self._x(s), self._x(e)
+            if xs < x < xe:
+                if xe - xs <= self.HANDLE_W:
+                    return ("move", i)   # 窄段：单枚胶囊，整段拖
+                if abs(x - xs) <= self.HIT:
                     return ("l", i)
-                if abs(x - self._x(e)) <= self.HIT:
+                if abs(x - xe) <= self.HIT:
                     return ("r", i)
                 return ("move", i)
         # 落在空白处：允许抓住任意段的边界手柄（窄段也能拖）
@@ -267,6 +295,12 @@ class TimelineRange(QWidget):
         if 0 <= self._cur < len(self._segs):
             order.remove(self._cur)
             order.insert(0, self._cur)
+        # 窄到手柄重叠的段：拖任一侧都会被最短长度卡住，改成整段平移
+        for i in order:
+            s, e = self._segs[i]
+            xs, xe = self._x(s), self._x(e)
+            if xe - xs <= self.HANDLE_W and abs(x - (xs + xe) / 2) <= self.HIT:
+                return ("move", i)
         for i in order:
             s, e = self._segs[i]
             if abs(x - self._x(s)) <= self.HIT:
@@ -741,6 +775,7 @@ class CutDialog(QDialog):
             self._chip_btns[i].setText(self._chip_text(i, *segs[i]))
         if self._chip_hint is not None:
             self._chip_hint.setText(self._chip_summary())
+        self._sync_fine()   # 回填「最短 1 秒」自动修正后的值
         self._refresh_totals()
 
 
